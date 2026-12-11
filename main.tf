@@ -43,7 +43,7 @@ resource "aws_security_group" "rds" {
   }
 
   egress {
-    description = "Respostas e atualizações do RDS dentro da VPC"
+    description = "Trafego de saida do RDS restrito a VPC"
     from_port   = 0
     to_port     = 0
     protocol    = "-1"
