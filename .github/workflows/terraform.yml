@@ -1,0 +1,151 @@
+name: terraform
+
+# develop -> homologação, main -> produção.
+# Pull Request: fmt, validate, Checkov e plan do ambiente de destino.
+# Merge (push): apply no ambiente da branch.
+# Manual (workflow_dispatch): apply ou destroy de um ambiente, útil para recriar ou
+# desligar os bancos entre sessões do AWS Academy.
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+  workflow_dispatch:
+    inputs:
+      ambiente:
+        description: Ambiente
+        type: choice
+        options: [homolog, prod]
+        required: true
+      acao:
+        description: Ação
+        type: choice
+        options: [apply, destroy]
+        default: apply
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TERRAFORM_VERSION: "1.16.6"
+
+jobs:
+  validar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform validate
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+      - name: Checkov (segurança do Terraform)
+        run: |
+          docker run --rm -v "$PWD:/tf" bridgecrew/checkov:latest \
+            -d /tf --framework terraform --compact --quiet
+
+  plan:
+    if: github.event_name == 'pull_request' && vars.DEPLOY_HABILITADO == 'true'
+    needs: validar
+    runs-on: ubuntu-latest
+    env:
+      AMBIENTE: ${{ github.base_ref == 'main' && 'prod' || 'homolog' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: terraform init
+        run: |
+          BUCKET=$(./scripts/bootstrap-state.sh)
+          terraform init \
+            -backend-config="bucket=${BUCKET}" \
+            -backend-config="key=oficina-infra-db/${AMBIENTE}.tfstate" \
+            -backend-config="region=${AWS_REGION}"
+
+      - name: terraform plan
+        run: terraform plan -var-file="envs/${AMBIENTE}.tfvars" -lock-timeout=5m
+
+  aplicar:
+    if: >-
+      (github.event_name == 'push' && vars.DEPLOY_HABILITADO == 'true')
+      || github.event_name == 'workflow_dispatch'
+    needs: validar
+    runs-on: ubuntu-latest
+    environment: ${{ (github.event_name == 'workflow_dispatch' && inputs.ambiente || (github.ref_name == 'main' && 'prod' || 'homolog')) == 'prod' && 'production' || 'homolog' }}
+    concurrency:
+      group: oficina-infra-db-${{ github.event_name == 'workflow_dispatch' && inputs.ambiente || (github.ref_name == 'main' && 'prod' || 'homolog') }}
+      cancel-in-progress: false
+    env:
+      AMBIENTE: ${{ github.event_name == 'workflow_dispatch' && inputs.ambiente || (github.ref_name == 'main' && 'prod' || 'homolog') }}
+      ACAO: ${{ github.event_name == 'workflow_dispatch' && inputs.acao || 'apply' }}
+    steps:
+      - name: Produção só a partir da main
+        if: env.AMBIENTE == 'prod' && github.ref_name != 'main'
+        run: |
+          echo "::error::O ambiente prod só pode ser alterado a partir da branch main."
+          exit 1
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: |
+          BUCKET=$(./scripts/bootstrap-state.sh)
+          terraform init \
+            -backend-config="bucket=${BUCKET}" \
+            -backend-config="key=oficina-infra-db/${AMBIENTE}.tfstate" \
+            -backend-config="region=${AWS_REGION}"
+
+      - name: terraform ${{ env.ACAO }}
+        run: |
+          if [ "$ACAO" = "destroy" ]; then
+            terraform destroy -auto-approve -var-file="envs/${AMBIENTE}.tfvars" -lock-timeout=5m
+          else
+            terraform apply -auto-approve -var-file="envs/${AMBIENTE}.tfvars" -lock-timeout=5m
+          fi
+
+      - name: Resumo
+        if: env.ACAO == 'apply'
+        run: |
+          {
+            echo "### RDS ${AMBIENTE}"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Endpoint | \`$(terraform output -raw endpoint)\` |"
+            echo "| Banco | \`$(terraform output -raw db_name)\` |"
+            echo "| Parâmetros no SSM | \`$(terraform output -raw ssm_prefix)/*\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
